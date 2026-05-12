@@ -83,7 +83,10 @@ function formatDate(d: Date): string {
 async function main() {
   console.log('🌱 Seeding database...');
 
-  // Clean existing data
+  // Clean existing data (order matters for foreign keys)
+  await prisma.studentCheckInOut.deleteMany();
+  await prisma.message.deleteMany();
+  await prisma.user.deleteMany();
   await prisma.grade.deleteMany();
   await prisma.attendance.deleteMany();
   await prisma.payment.deleteMany();
@@ -146,7 +149,6 @@ async function main() {
   for (const student of students) {
     for (const subject of subjects) {
       for (let tri = 1; tri <= 3; tri++) {
-        // 2-3 grades per subject per trimester
         const numGrades = Math.floor(Math.random() * 2) + 2;
         for (let g = 0; g < numGrades; g++) {
           const examType = examTypes[Math.floor(Math.random() * examTypes.length)];
@@ -168,7 +170,6 @@ async function main() {
     }
   }
 
-  // Batch insert grades (SQLite has limits on batch size)
   const BATCH_SIZE = 100;
   for (let i = 0; i < gradesData.length; i += BATCH_SIZE) {
     const batch = gradesData.slice(i, i + BATCH_SIZE);
@@ -182,7 +183,6 @@ async function main() {
   for (let d = 13; d >= 0; d--) {
     const date = new Date(today);
     date.setDate(date.getDate() - d);
-    // Skip weekends
     if (date.getDay() === 0 || date.getDay() === 6) continue;
     const dateStr = formatDate(date);
     for (const student of students) {
@@ -212,7 +212,6 @@ async function main() {
   const paymentsData: { studentId: string; amount: number; paymentType: string; method: string; status: string; date: string; receiptNumber: string; reference?: string }[] = [];
 
   for (const student of students) {
-    // Inscription payment
     paymentsData.push({
       studentId: student.id,
       amount: 150,
@@ -222,7 +221,6 @@ async function main() {
       date: '2025-09-01',
       receiptNumber: `REC-${student.id.slice(-6).toUpperCase()}-INS`,
     });
-    // Scolarité payments (3 trimesters)
     for (let tri = 1; tri <= 3; tri++) {
       const isPaid = Math.random() > 0.2 || tri === 1;
       paymentsData.push({
@@ -236,7 +234,6 @@ async function main() {
         reference: `FAC-2025-T${tri}`,
       });
     }
-    // Some have cantine and transport
     if (Math.random() > 0.5) {
       paymentsData.push({
         studentId: student.id,
@@ -272,7 +269,6 @@ async function main() {
 
   for (const classe of classes) {
     for (let day = 1; day <= 5; day++) {
-      // Pick subjects for this day
       const daySubjects = [];
       const usedSlots = new Set<number>();
       for (let i = 0; i < 4; i++) {
@@ -300,6 +296,89 @@ async function main() {
 
   await Promise.all(timetableData.map(t => prisma.timetableSlot.create({ data: t })));
   console.log(`✅ Created ${timetableData.length} timetable slots`);
+
+  // ========== NEW: Create Users ==========
+
+  // Admin user
+  const adminUser = await prisma.user.create({
+    data: { login: 'admin', password: 'admin', firstName: 'Admin', lastName: 'Ecole', role: 'admin', phone: '01 23 45 67 89', email: 'admin@ecole.fr' }
+  });
+  console.log(`✅ Created admin user`);
+
+  // Teacher users (linked to existing teachers)
+  const teacherUsers = await Promise.all([
+    prisma.user.create({ data: { login: 'j.dupont', password: 'prof', firstName: 'Jean', lastName: 'Dupont', role: 'teacher', phone: '06 12 34 56 78', email: 'jean.dupont@ecole.fr', teacherId: teachers[0].id } }),
+    prisma.user.create({ data: { login: 'm.martin', password: 'prof', firstName: 'Marie', lastName: 'Martin', role: 'teacher', phone: '06 23 45 67 89', email: 'marie.martin@ecole.fr', teacherId: teachers[1].id } }),
+    prisma.user.create({ data: { login: 'p.bernard', password: 'prof', firstName: 'Paul', lastName: 'Bernard', role: 'teacher', phone: '06 34 56 78 90', email: 'paul.bernard@ecole.fr', teacherId: teachers[2].id } }),
+    prisma.user.create({ data: { login: 'c.petit', password: 'prof', firstName: 'Claire', lastName: 'Petit', role: 'teacher', phone: '06 45 67 89 01', email: 'claire.petit@ecole.fr', teacherId: teachers[3].id } }),
+  ]);
+  console.log(`✅ Created ${teacherUsers.length} teacher users`);
+
+  // Parent users (linked to first 12 students)
+  const parentUsers = await Promise.all(
+    students.slice(0, 12).map((student, i) => {
+      const nameParts = parentNames[i].split(' ');
+      const title = nameParts[0]; // M. or Mme.
+      const firstNameRaw = nameParts.slice(-1)[0];
+      return prisma.user.create({
+        data: {
+          login: `parent.${student.lastName.toLowerCase()}.${i}`,
+          password: 'parent',
+          firstName: firstNameRaw,
+          lastName: student.lastName,
+          role: 'parent',
+          phone: student.parentPhone,
+          email: `${student.lastName.toLowerCase()}.${i}@parent.fr`,
+          parentId: student.id,
+        }
+      });
+    })
+  );
+  console.log(`✅ Created ${parentUsers.length} parent users`);
+
+  // Sample messages
+  const sampleMessages = [
+    // Messages to parents
+    ...parentUsers.slice(0, 6).map((pu, i) => ({
+      fromUserId: adminUser.id, toUserId: pu.id,
+      subject: i % 2 === 0 ? 'Rappel de paiement scolarité' : 'Informations importantes',
+      content: i % 2 === 0 
+        ? 'Bonjour, nous vous rappelons que le paiement de la scolarité du 3ème trimestre est en attente. Merci de régulariser votre situation dès que possible.' 
+        : 'Les vacances de printemps auront lieu du 12 au 26 avril. Bonnes vacances à toute la famille!',
+      type: i % 2 === 0 ? 'relance' : 'info',
+      channel: i % 3 === 0 ? 'whatsapp' : i % 3 === 1 ? 'sms' : 'app',
+    })),
+    // Messages from teachers to parents
+    ...parentUsers.slice(0, 4).map((pu, i) => ({
+      fromUserId: teacherUsers[i % teacherUsers.length].id, toUserId: pu.id,
+      subject: i % 2 === 0 ? 'Note du devoir de Maths' : 'Comportement en classe',
+      content: i % 2 === 0
+        ? 'Bonjour, le résultat de votre enfant au dernier devoir de Mathématiques est excellent. Continuez à l\'encourager!'
+        : 'Je souhaite vous informer que votre enfant a eu un très bon comportement ce mois-ci. Félicitations!',
+      type: 'note',
+      channel: 'app',
+    })),
+  ];
+
+  await Promise.all(sampleMessages.map(m => prisma.message.create({ data: { ...m, isRead: Math.random() > 0.5 } })));
+  console.log(`✅ Created ${sampleMessages.length} messages`);
+
+  // Sample check-ins for today
+  const todayStr = today.toISOString().split('T')[0];
+  const checkIns = [];
+  for (let i = 0; i < 15; i++) {
+    const student = students[i];
+    checkIns.push({
+      studentId: student.id,
+      type: 'arrivee',
+      date: todayStr,
+      time: `0${7 + Math.floor(Math.random() * 2)}:${String(Math.floor(Math.random() * 60)).padStart(2, '0')}`,
+      notedById: adminUser.id,
+      comment: null,
+    });
+  }
+  await Promise.all(checkIns.map(c => prisma.studentCheckInOut.create({ data: c })));
+  console.log(`✅ Created ${checkIns.length} check-in records`);
 
   console.log('🎉 Seeding complete!');
 }
